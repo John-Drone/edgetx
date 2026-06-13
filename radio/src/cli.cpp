@@ -23,6 +23,7 @@
 #include <FreeRTOS/include/stream_buffer.h>
 
 #include "opentx.h"
+#include "crc.h"
 #include "timers_driver.h"
 #include "hal/watchdog_driver.h"
 
@@ -73,6 +74,22 @@ static void* cliSendCtx = nullptr;
 
 static const etx_serial_driver_t* cliSerialDriver = nullptr;
 static void* cliSerialDriverCtx = nullptr;
+
+// CRSF trainer mode state (for ground station reverse control)
+static bool cliTrainerCrsfActive = false;
+
+// CRSF frame parser state machine
+enum CrsfRxState {
+  CRSF_STATE_SYNC,     // Waiting for sync byte (0xEE or 0xC8)
+  CRSF_STATE_LEN,      // Received sync, waiting for length
+  CRSF_STATE_DATA,     // Collecting frame data + CRC
+};
+static CrsfRxState cliCrsfState = CRSF_STATE_SYNC;
+static uint8_t cliCrsfRxBuf[32]; // Max CRSF frame: 1(addr) + 1(len) + 30(max payload) + 1(crc)
+static uint8_t cliCrsfRxIdx = 0;
+static uint8_t cliCrsfRxLen = 0; // Expected frame length (value of length byte)
+
+static bool cliProcessCrsfByte(uint8_t byte);
 
 static uint8_t cliTracesEnabled = false;
 static void (*cliTracesOldCb)(void*, uint8_t);
@@ -1262,8 +1279,8 @@ void printAudioVars()
 }
 #endif
 
-#if defined(DEBUG)
-
+// cliDisplay is available without DEBUG for ground station integration
+// (e.g., "p outputs" used by FLAPLINK to read channel values)
 #include "hal/switch_driver.h"
 
 #if defined(DISK_CACHE)
@@ -1401,6 +1418,206 @@ int cliDisplay(const char ** argv)
   return 0;
 }
 
+// CRSF frame constants (matching ground station protocol)
+#define CRSF_ADDR_MODULE     0xEE
+#define CRSF_TYPE_CHANNELS   0x16
+#define CRSF_CH_BITS         11
+#define CRSF_CH_CENTER       992   // 0x3E0
+#define CRSF_CH_MASK         ((1 << CRSF_CH_BITS) - 1)
+
+/**
+ * Decode a CRSF channel frame (type 0x16) and populate trainerInput[].
+ * Frame format: [addr][len][type|payload][crc]
+ * Payload: 22 bytes of packed 11-bit channel data (16 channels)
+ *          optionally followed by 1 byte arming flag
+ * CRC is computed over type + payload (len - 1 bytes)
+ */
+static void cliDecodeCrsfChannels(const uint8_t* frame, uint8_t frameLen)
+{
+  uint8_t len = frame[1];
+  if (len < 3 || frameLen < (uint8_t)(len + 2)) return;
+
+  uint8_t type = frame[2];
+  if (type != CRSF_TYPE_CHANNELS) return;
+
+  // Verify CRC
+  uint8_t expectedCrc = crc8(&frame[2], len - 1);
+  uint8_t actualCrc = frame[1 + len]; // frame[addr + len + 1] = frame[1 + len]
+  if (expectedCrc != actualCrc) return;
+
+  // Decode 16 channels * 11 bits = 176 bits = 22 bytes
+  const uint8_t* data = &frame[3];
+  uint32_t bits = 0;
+  uint32_t bitsAvailable = 0;
+  for (uint8_t i = 0; i < MAX_TRAINER_CHANNELS; i++) {
+    while (bitsAvailable < CRSF_CH_BITS) {
+      bits |= (uint32_t)(*data++) << bitsAvailable;
+      bitsAvailable += 8;
+    }
+    uint16_t raw = bits & CRSF_CH_MASK;
+    // trainerInput range: -512 ~ +512
+    // decode: pulses = (raw - CRSF_CH_CENTER) * 5 / 8
+    trainerInput[i] = ((int32_t)(raw - CRSF_CH_CENTER) * 5) / 8;
+    bitsAvailable -= CRSF_CH_BITS;
+    bits >>= CRSF_CH_BITS;
+  }
+
+  trainerResetTimer();
+}
+
+/**
+ * CRSF frame parser state machine. Called byte-by-byte from the CLI task.
+ * When a complete valid CRSF frame is received, populates trainerInput[].
+ */
+static bool cliProcessCrsfByte(uint8_t byte)
+{
+  switch (cliCrsfState) {
+    case CRSF_STATE_SYNC:
+      if (byte == CRSF_ADDR_MODULE || byte == 0xC8) {
+        cliCrsfRxBuf[0] = byte;
+        cliCrsfRxIdx = 1;
+        cliCrsfState = CRSF_STATE_LEN;
+        return true; // consumed as CRSF
+      }
+      return false; // not a CRSF byte, pass to text buffer
+
+    case CRSF_STATE_LEN:
+      if (byte >= 2 && byte <= 30) {
+        cliCrsfRxBuf[1] = byte;
+        cliCrsfRxLen = byte;
+        cliCrsfRxIdx = 2;
+        cliCrsfState = CRSF_STATE_DATA;
+      } else {
+        cliCrsfState = CRSF_STATE_SYNC; // Invalid length, resync
+      }
+      return true; // consumed
+
+    case CRSF_STATE_DATA:
+      cliCrsfRxBuf[cliCrsfRxIdx++] = byte;
+      // Frame complete? addr(1) + len(1) + payload + crc(1) = len + 2
+      if (cliCrsfRxIdx >= (uint8_t)(cliCrsfRxLen + 2)) {
+        cliDecodeCrsfChannels(cliCrsfRxBuf, cliCrsfRxIdx);
+        cliCrsfState = CRSF_STATE_SYNC;
+      }
+      return true; // consumed
+  }
+  return false;
+}
+
+/**
+ * CLI trainer command: allows ground station to dynamically switch trainer mode
+ * Usage:
+ *   trainer crsf on   - set trainer mode to MASTER_SERIAL (SBUS/CRSF on VCP/AUX)
+ *   trainer crsf off  - set trainer mode to OFF
+ *   trainer sbus on   - set trainer mode to MASTER_SBUS_EXTERNAL_MODULE
+ *   trainer sbus off  - set trainer mode to OFF
+ *   trainer mode <n>  - set trainer mode directly (0=OFF,1=MASTER_TRAINER_JACK,2=SLAVE,3=MASTER_SBUS_EXT,4=MASTER_CPPM_EXT,5=MASTER_SERIAL)
+ *   trainer status    - print current trainer mode
+ */
+int cliTrainer(const char ** argv)
+{
+  if (argv[1][0] == '\0') {
+    cliSerialPrint("Usage: trainer crsf on|off | sbus on|off | mode <0-6> | status");
+    return 0;
+  }
+
+  if (!strcmp(argv[1], "status")) {
+    static const char * const modeNames[] = {
+      "OFF", "MASTER_TRAINER_JACK", "SLAVE",
+      "MASTER_SBUS_EXT", "MASTER_CPPM_EXT", "MASTER_SERIAL",
+      "MASTER_BT", "SLAVE_BT", "MULTI"
+    };
+    uint8_t mode = g_model.trainerData.mode;
+    if (mode < sizeof(modeNames)/sizeof(modeNames[0]))
+      cliSerialPrint("trainer mode = %d (%s)", mode, modeNames[mode]);
+    else
+      cliSerialPrint("trainer mode = %d (unknown)", mode);
+    cliSerialPrint("trainer valid = %s", isTrainerValid() ? "yes" : "no");
+    cliSerialPrint("trainer connected = %s", isTrainerConnected() ? "yes" : "no");
+    cliSerialPrint("cli crsf active = %s", cliTrainerCrsfActive ? "yes" : "no");
+    cliSerialPrint("trainerInput[0..3] = %d %d %d %d",
+                   (int)trainerInput[0], (int)trainerInput[1],
+                   (int)trainerInput[2], (int)trainerInput[3]);
+    return 0;
+  }
+
+  if (!strcmp(argv[1], "crsf")) {
+    if (argv[2][0] == '\0') {
+      cliSerialPrint("Usage: trainer crsf on|off");
+      return 0;
+    }
+    if (!strcmp(argv[2], "on")) {
+      // Enable CRSF trainer mode on the CLI serial port (USB VCP)
+      // CRSF frames are parsed directly by the CLI task and fed into trainerInput[]
+      // Also set model trainer mode so Tr1-Tr16 mixer sources appear in GUI
+      // NOTE: We do NOT call checkTrainerSettings() to avoid setting SBUS input
+      // callbacks on AUX serial - the CRSF data comes from USB VCP.
+      cliTrainerCrsfActive = true;
+      cliCrsfState = CRSF_STATE_SYNC;
+      cliCrsfRxIdx = 0;
+      g_model.trainerData.mode = TRAINER_MODE_MASTER_SERIAL;
+      storageDirty(EE_MODEL);
+      cliSerialPrint("trainer: CLI CRSF mode ON, Tr1-16 now visible in mixer");
+      return 0;
+    }
+    if (!strcmp(argv[2], "off")) {
+      cliTrainerCrsfActive = false;
+      cliCrsfState = CRSF_STATE_SYNC;
+      cliCrsfRxIdx = 0;
+      g_model.trainerData.mode = TRAINER_MODE_OFF;
+      storageDirty(EE_MODEL);
+      cliSerialPrint("trainer: CLI CRSF mode OFF");
+      return 0;
+    }
+    cliSerialPrint("trainer: unknown argument '%s'", argv[2]);
+    return 0;
+  }
+
+  if (!strcmp(argv[1], "sbus")) {
+    if (argv[2][0] == '\0') {
+      cliSerialPrint("Usage: trainer sbus on|off");
+      return 0;
+    }
+    if (!strcmp(argv[2], "on")) {
+      g_model.trainerData.mode = TRAINER_MODE_MASTER_SBUS_EXTERNAL_MODULE;
+      storageDirty(EE_MODEL);
+      checkTrainerSettings();
+      cliSerialPrint("trainer: SBUS external module mode ON");
+      return 0;
+    }
+    if (!strcmp(argv[2], "off")) {
+      g_model.trainerData.mode = TRAINER_MODE_OFF;
+      storageDirty(EE_MODEL);
+      checkTrainerSettings();
+      cliSerialPrint("trainer: SBUS external module mode OFF");
+      return 0;
+    }
+    cliSerialPrint("trainer: unknown argument '%s'", argv[2]);
+    return 0;
+  }
+
+  if (!strcmp(argv[1], "mode")) {
+    int mode = 0;
+    if (toInt(argv, 2, &mode) > 0) {
+      if (mode >= TRAINER_MODE_MIN() && mode <= TRAINER_MODE_MAX()) {
+        g_model.trainerData.mode = mode;
+        storageDirty(EE_MODEL);
+        checkTrainerSettings();
+        cliSerialPrint("trainer: mode set to %d", mode);
+      } else {
+        cliSerialPrint("trainer: mode %d out of range [%d-%d]", mode, TRAINER_MODE_MIN(), TRAINER_MODE_MAX());
+      }
+    } else {
+      cliSerialPrint("trainer: invalid mode value");
+    }
+    return 0;
+  }
+
+  cliSerialPrint("trainer: unknown subcommand '%s'", argv[1]);
+  return 0;
+}
+
+#if defined(DEBUG)
 int cliDebugVars(const char ** argv)
 {
 #if defined(INTERNAL_MODULE_PXX2) && defined(ACCESS_DENIED) && !defined(SIMU)
@@ -1621,12 +1838,13 @@ const CliCommand cliCommands[] = {
   { "play", cliPlay, "<filename>" },
   { "reboot", cliReboot, "[wdt]" },
   { "set", cliSet, "<what> <value>" },
+  { "print", cliDisplay, "<address> [<size>] | <what>" },
+  { "p", cliDisplay, "<address> [<size>] | <what>" },
+  { "trainer", cliTrainer, "crsf on|off | sbus on|off | mode <0-6> | status" },
 #if defined(ENABLE_SERIAL_PASSTHROUGH)
   { "serialpassthrough", cliSerialPassthrough, "<port type> <port number>"},
 #endif
 #if defined(DEBUG)
-  { "print", cliDisplay, "<address> [<size>] | <what>" },
-  { "p", cliDisplay, "<address> [<size>] | <what>" },
   { "stackinfo", cliStackInfo, "" },
   { "meminfo", cliMemoryInfo, "" },
   { "test", cliTest, "new | graphics | memspd" },
@@ -1731,6 +1949,12 @@ void cliTask(void * pdata)
     }
 
     if (!xReceivedBytes) {
+      continue;
+    }
+
+    // CRSF trainer mode: intercept binary CRSF frames on the same serial port
+    // Non-CRSF bytes (ASCII text) pass through to normal CLI text processing.
+    if (cliTrainerCrsfActive && cliProcessCrsfByte(c)) {
       continue;
     }
 

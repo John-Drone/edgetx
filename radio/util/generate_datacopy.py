@@ -98,9 +98,10 @@ def main():
         sys.exit(-1)
 
     index = find_clang.index
-    args = ['-x', 'c++', '-std=c++11'] + sys.argv[2:]
+    args = ['-x', 'c++', '-std=c++11', '-nostdinc'] + sys.argv[2:]
     if find_clang.builtin_hdr_path:
-        args.append("-I" + find_clang.builtin_hdr_path)
+        args.append("-isystem")
+        args.append(find_clang.builtin_hdr_path)
 
     translation_unit = index.parse(sys.argv[1], args)
 

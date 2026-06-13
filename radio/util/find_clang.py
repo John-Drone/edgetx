@@ -69,13 +69,16 @@ def findLibClang():
         libSuffix = ".dylib"
     elif sys.platform.startswith("linux"):
         knownPaths = [
+            os.environ.get("EDGETX_LIBCLANG_PATH", ""),
+            "/usr/lib/llvm-10/lib",
             "/usr/lib/llvm-7/lib",
             "/usr/lib/llvm-6.0/lib",
             "/usr/lib/llvm-3.8/lib",
             "/usr/local/lib",
             "/usr/lib",
-            "/usr/lib64"
+            "/usr/lib64",
         ]
+        knownPaths = [p for p in knownPaths if p]
         libSuffix = ".so"
     elif sys.platform == "win32" or sys.platform == "msys":
         knownPaths = os.environ.get("PATH").split(os.pathsep)
@@ -88,6 +91,12 @@ def findLibClang():
         # print("trying " + path)
         if os.path.exists(path + "/libclang" + libSuffix):
             return path
+        elif sys.platform.startswith("linux"):
+            # Check for versioned libclang.so.X files
+            if os.path.isdir(path):
+                for f in sorted(os.listdir(path), reverse=True):
+                    if re.match(r'^libclang(-\d+(\.\d+)*)?\.so(\.\d+)?$', f):
+                        return os.path.join(path, f)
         elif (sys.platform == "win32" or sys.platform == "msys"):
             # Check for versioned and non-versioned libclang.dll if on msys
             pattern = re.compile(r'^libclang(-\d+(\.\d+)?)?\.dll$')
