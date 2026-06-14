@@ -1012,7 +1012,12 @@ bool isTrainerModeAvailable(int mode)
 #endif
 
   if (mode == TRAINER_MODE_MASTER_SERIAL) {
-    return serialGetModePort(UART_MODE_SBUS_TRAINER) >= 0;
+    // 允许：1) 串口配置为 SBUS_TRAINER（传统方式），2) USB VCP 可用（CLI/CRSF 方式，地面站反向控制）
+    return serialGetModePort(UART_MODE_SBUS_TRAINER) >= 0
+#if defined(USB_SERIAL)
+        || true
+#endif
+        ;
   }
 
   if ((mode == TRAINER_MODE_MASTER_BLUETOOTH ||

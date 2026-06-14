@@ -1,0 +1,907 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>EdgeTX CRSF Ground Station</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { background: #1a1a2e; color: #e0e0e0; font-family: 'Segoe UI', monospace; overflow: hidden; height: 100vh; }
+
+.header { background: #16213e; padding: 8px 16px; display: flex; align-items: center; gap: 12px; border-bottom: 1px solid #0f3460; }
+.header h1 { font-size: 16px; color: #e94560; white-space: nowrap; }
+.status { font-size: 12px; padding: 3px 10px; border-radius: 10px; }
+.status.connected { background: #0a8754; color: #fff; }
+.status.disconnected { background: #555; color: #aaa; }
+
+.main { display: flex; height: calc(100vh - 42px); }
+
+/* Left panel: sticks + channels */
+.left-panel { flex: 1; display: flex; flex-direction: column; padding: 10px; gap: 10px; min-width: 0; }
+
+.sticks-area { display: flex; justify-content: center; gap: 40px; flex: 1; align-items: center; }
+.stick-container { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+.stick-label { font-size: 12px; color: #888; }
+.stick-canvas { border: 2px solid #0f3460; border-radius: 50%; cursor: crosshair; background: #0d1b2a; touch-action: none; }
+
+.channels-panel { background: #16213e; border-radius: 8px; padding: 10px; }
+.channels-grid { display: grid; grid-template-columns: repeat(8, 1fr); gap: 4px; }
+.ch-bar { display: flex; flex-direction: column; align-items: center; gap: 2px; }
+.ch-name { font-size: 10px; color: #888; }
+.ch-value { font-size: 10px; color: #e94560; font-weight: bold; }
+.ch-track { width: 100%; height: 60px; background: #0d1b2a; border-radius: 3px; position: relative; }
+.ch-fill { position: absolute; bottom: 0; left: 0; right: 0; background: linear-gradient(to top, #e94560, #0f3460); border-radius: 3px; transition: height 0.05s; }
+.ch-center { position: absolute; left: 0; right: 0; top: 50%; height: 1px; background: #333; }
+
+/* Right panel: CLI */
+.right-panel { width: 420px; display: flex; flex-direction: column; border-left: 1px solid #0f3460; }
+.cli-output { flex: 1; background: #0d1b2a; padding: 10px; font-family: 'Consolas', monospace; font-size: 12px; overflow-y: auto; white-space: pre-wrap; word-break: break-all; }
+.cli-output .rx { color: #0f0; }
+.cli-output .tx { color: #e94560; }
+.cli-output .sys { color: #888; }
+.cli-output .crsf { color: #00bfff; }
+.cli-input-row { display: flex; background: #16213e; border-top: 1px solid #0f3460; }
+.cli-input { flex: 1; background: #0d1b2a; border: none; color: #0f0; padding: 8px 10px; font-family: 'Consolas', monospace; font-size: 12px; outline: none; }
+.cli-send { background: #e94560; border: none; color: #fff; padding: 8px 16px; cursor: pointer; font-size: 12px; }
+.cli-send:hover { background: #c73652; }
+
+/* Controls bar */
+.controls-bar { display: flex; gap: 6px; padding: 6px 10px; background: #16213e; border-top: 1px solid #0f3460; flex-wrap: wrap; align-items: center; }
+.btn { padding: 4px 12px; border: 1px solid #0f3460; background: #1a1a2e; color: #e0e0e0; border-radius: 4px; cursor: pointer; font-size: 11px; white-space: nowrap; }
+.btn:hover { background: #0f3460; }
+.btn.active { background: #e94560; border-color: #e94560; color: #fff; }
+.btn.connect { background: #0a8754; border-color: #0a8754; color: #fff; }
+.btn.connect:hover { background: #0c9f60; }
+.btn.gp { background: #e94560; border-color: #e94560; color: #fff; }
+.btn.gp.active { background: #0a8754; border-color: #0a8754; }
+
+.kb-hint { font-size: 10px; color: #555; margin-left: auto; }
+</style>
+</head>
+<body>
+
+<div class="header">
+  <h1>EdgeTX CRSF Ground Station</h1>
+  <span id="statusBadge" class="status disconnected">Disconnected</span>
+  <button id="btnConnect" class="btn connect" onclick="toggleConnection()">Connect (Serial)</button>
+  <button id="btnGamepad" class="btn gp" onclick="toggleGamepad()">Gamepad (HID)</button>
+  <button id="btnStream" class="btn" onclick="toggleStream()">Stream OFF</button>
+  <span id="frameCounter" class="status disconnected" style="margin-left:8px;">Frames: 0</span>
+</div>
+
+<div class="main">
+  <div class="left-panel">
+    <div class="sticks-area">
+      <div class="stick-container">
+        <div class="stick-label">Left Stick (CH3/CH2)</div>
+        <canvas id="stickL" class="stick-canvas" width="220" height="220"></canvas>
+      </div>
+      <div class="stick-container">
+        <div class="stick-label">Right Stick (CH1/CH4)</div>
+        <canvas id="stickR" class="stick-canvas" width="220" height="220"></canvas>
+      </div>
+    </div>
+    <div class="channels-panel">
+      <div class="channels-grid" id="channelsGrid"></div>
+    </div>
+  </div>
+
+  <div class="right-panel">
+    <div class="cli-output" id="cliOutput"></div>
+    <div class="cli-input-row">
+      <input class="cli-input" id="cliInput" placeholder="Debug: raw text to send..." onkeydown="if(event.key==='Enter')sendCliCmd()">
+      <button class="cli-send" onclick="sendCliCmd()">Send</button>
+    </div>
+    <div class="controls-bar">
+      <button class="btn" onclick="clearCli()">Clear Log</button>
+      <button class="btn" onclick="resetSticks()">Center Sticks</button>
+      <span class="kb-hint">WASD=Right Stick | Arrows=Left Stick | Space=Center</span>
+    </div>
+  </div>
+</div>
+
+<script>
+// ==================== CRSF Protocol ====================
+const CRSF_ADDR_MODULE = 0xEE;
+const CRSF_UART_SYNC   = 0xC8;
+const CRSF_TYPE_CHANNELS = 0x16;
+const CRSF_CH_BITS = 11;
+const CRSF_CH_CENTER = 992;
+const CRSF_CH_MASK = (1 << CRSF_CH_BITS) - 1;
+
+// CRC8 table (polynomial 0xD5)
+const crc8tab = new Uint8Array([
+  0x00, 0xD5, 0x7F, 0xAA, 0xFE, 0x2B, 0x81, 0x54,
+  0x29, 0xFC, 0x56, 0x83, 0xD7, 0x02, 0xA8, 0x7D,
+  0x52, 0x87, 0x2D, 0xF8, 0xAC, 0x79, 0xD3, 0x06,
+  0x7B, 0xAE, 0x04, 0xD1, 0x85, 0x50, 0xFA, 0x2F,
+  0xA4, 0x71, 0xDB, 0x0E, 0x5A, 0x8F, 0x25, 0xF0,
+  0x8D, 0x58, 0xF2, 0x27, 0x73, 0xA6, 0x0C, 0xD9,
+  0xF6, 0x23, 0x89, 0x5C, 0x08, 0xDD, 0x77, 0xA2,
+  0xDF, 0x0A, 0xA0, 0x75, 0x21, 0xF4, 0x5E, 0x8B,
+  0x9D, 0x48, 0xE2, 0x37, 0x63, 0xB6, 0x1C, 0xC9,
+  0xB4, 0x61, 0xCB, 0x1E, 0x4A, 0x9F, 0x35, 0xE0,
+  0xCF, 0x1A, 0xB0, 0x65, 0x31, 0xE4, 0x4E, 0x9B,
+  0xE6, 0x33, 0x99, 0x4C, 0x18, 0xCD, 0x67, 0xB2,
+  0x39, 0xEC, 0x46, 0x93, 0xC7, 0x12, 0xB8, 0x6D,
+  0x10, 0xC5, 0x6F, 0xBA, 0xEE, 0x3B, 0x91, 0x44,
+  0x6B, 0xBE, 0x14, 0xC1, 0x95, 0x40, 0xEA, 0x3F,
+  0x42, 0x97, 0x3D, 0xE8, 0xBC, 0x69, 0xC3, 0x16,
+  0xE3, 0x36, 0x9C, 0x49, 0x1D, 0xC8, 0x62, 0xB7,
+  0xCA, 0x1F, 0xB5, 0x60, 0x34, 0xE1, 0x4B, 0x9E,
+  0xB1, 0x64, 0xCE, 0x1B, 0x4F, 0x9A, 0x30, 0xE5,
+  0x98, 0x4D, 0xE7, 0x32, 0x66, 0xB3, 0x19, 0xCC,
+  0x47, 0x92, 0x38, 0xED, 0xB9, 0x6C, 0xC6, 0x13,
+  0x6E, 0xBB, 0x11, 0xC4, 0x90, 0x45, 0xEF, 0x3A,
+  0x15, 0xC0, 0x6A, 0xBF, 0xEB, 0x3E, 0x94, 0x41,
+  0x3C, 0xE9, 0x43, 0x96, 0xC2, 0x17, 0xBD, 0x68,
+  0x7A, 0xAF, 0x05, 0xD0, 0x84, 0x51, 0xFB, 0x2E,
+  0x53, 0x86, 0x2C, 0xF9, 0xAD, 0x78, 0xD2, 0x07,
+  0x28, 0xFD, 0x57, 0x82, 0xD6, 0x03, 0xA9, 0x7C,
+  0x01, 0xD4, 0x7E, 0xAB, 0xFF, 0x2A, 0x80, 0x55,
+  0x84, 0x51, 0xFB, 0x2E, 0x7A, 0xAF, 0x05, 0xD0,
+  0xAD, 0x78, 0xD2, 0x07, 0x53, 0x86, 0x2C, 0xF9,
+  0xF6, 0x23, 0x89, 0x5C, 0x08, 0xDD, 0x77, 0xA2,
+  0xDF, 0x0A, 0xA0, 0x75, 0x21, 0xF4, 0x5E, 0x8B
+]);
+
+function crc8(ptr, len) {
+  let crc = 0;
+  for (let i = 0; i < len; i++) crc = crc8tab[crc ^ ptr[i]];
+  return crc;
+}
+
+// Decode CRSF channel frame (type 0x16)
+// Returns array of 16 channel values (0-2047, center=992) or null
+function decodeCrsfChannels(frame) {
+  if (frame.length < 26) return null;
+  const addr = frame[0];
+  if (addr !== CRSF_ADDR_MODULE && addr !== CRSF_UART_SYNC) return null;
+  const len = frame[1];
+  if (len !== 24) return null;
+  const type = frame[2];
+  if (type !== CRSF_TYPE_CHANNELS) return null;
+
+  // Verify CRC
+  const expectedCrc = crc8(frame.slice(2), 23);
+  const actualCrc = frame[25];
+  if (expectedCrc !== actualCrc) return null;
+
+  // Decode 16 channels * 11 bits = 176 bits = 22 bytes
+  const data = frame.slice(3, 25);
+  const channels = new Uint16Array(16);
+  let bits = 0, bitsAvailable = 0, byteIdx = 0;
+  for (let i = 0; i < 16; i++) {
+    while (bitsAvailable < CRSF_CH_BITS) {
+      bits |= data[byteIdx++] << bitsAvailable;
+      bitsAvailable += 8;
+    }
+    channels[i] = bits & CRSF_CH_MASK;
+    bitsAvailable -= CRSF_CH_BITS;
+    bits >>= CRSF_CH_BITS;
+  }
+  return channels;
+}
+
+// Encode CRSF channel frame (type 0x16)
+// channels: array of 16 values (0-2047, center=992)
+function encodeCrsfChannels(channels) {
+  const frame = new Uint8Array(26);
+  frame[0] = CRSF_ADDR_MODULE; // 0xEE
+  frame[1] = 24; // len
+  frame[2] = CRSF_TYPE_CHANNELS; // 0x16
+
+  let bits = 0, bitsAvailable = 0, idx = 3;
+  for (let i = 0; i < 16; i++) {
+    let val = Math.max(0, Math.min(2047, channels[i]));
+    bits |= val << bitsAvailable;
+    bitsAvailable += CRSF_CH_BITS;
+    while (bitsAvailable >= 8) {
+      frame[idx++] = bits & 0xFF;
+      bits >>= 8;
+      bitsAvailable -= 8;
+    }
+  }
+
+  // CRC over type + payload
+  frame[25] = crc8(frame.slice(2), 23);
+  return frame;
+}
+
+// ==================== CRSF Frame Parser ====================
+const CRSF_STATE_SYNC = 0;
+const CRSF_STATE_LEN = 1;
+const CRSF_STATE_DATA = 2;
+
+let crsfRxState = CRSF_STATE_SYNC;
+let crsfRxBuf = new Uint8Array(64);
+let crsfRxIdx = 0;
+let crsfRxLen = 0;
+
+function resetCrsfParser() {
+  crsfRxState = CRSF_STATE_SYNC;
+  crsfRxIdx = 0;
+}
+
+function processCrsfByte(byte) {
+  switch (crsfRxState) {
+    case CRSF_STATE_SYNC:
+      if (byte === CRSF_ADDR_MODULE || byte === CRSF_UART_SYNC) {
+        crsfRxBuf[0] = byte;
+        crsfRxIdx = 1;
+        crsfRxState = CRSF_STATE_LEN;
+      }
+      return null;
+
+    case CRSF_STATE_LEN:
+      if (byte >= 2 && byte <= 30) {
+        crsfRxBuf[1] = byte;
+        crsfRxLen = byte;
+        crsfRxIdx = 2;
+        crsfRxState = CRSF_STATE_DATA;
+      } else {
+        crsfRxState = CRSF_STATE_SYNC;
+      }
+      return null;
+
+    case CRSF_STATE_DATA:
+      crsfRxBuf[crsfRxIdx++] = byte;
+      if (crsfRxIdx >= crsfRxLen + 2) {
+        const frame = crsfRxBuf.slice(0, crsfRxIdx);
+        crsfRxState = CRSF_STATE_SYNC;
+        if (frame[2] === CRSF_TYPE_CHANNELS) {
+          return decodeCrsfChannels(frame);
+        }
+      }
+      return null;
+  }
+  return null;
+}
+
+// ==================== Channel State ====================
+const CH_NAMES = ['CH1','CH2','CH3','CH4','CH5','CH6','CH7','CH8',
+                  'CH9','CH10','CH11','CH12','CH13','CH14','CH15','CH16'];
+
+// Channel values in CRSF 11-bit range (0-2047, center=992)
+let rxChannels = new Uint16Array(16).fill(992);  // Received from radio
+let txChannels = new Uint16Array(16).fill(992);  // Sent to radio (virtual sticks)
+
+// Convert CRSF raw (0-2047) to percentage (0-100)
+function crsfToPercent(raw) { return ((raw - 0) / 2047) * 100; }
+// Convert CRSF raw to -100..+100
+function crsfToSigned(raw) { return ((raw - 992) / 992) * 100; }
+
+// ==================== Virtual Sticks ====================
+const STICK_SIZE = 220;
+const STICK_RADIUS = STICK_SIZE / 2;
+const KNOB_RADIUS = 18;
+
+class VirtualStick {
+  constructor(canvasId, chX, chY, invertX, invertY) {
+    this.canvas = document.getElementById(canvasId);
+    this.ctx = this.canvas.getContext('2d');
+    this.chX = chX;  // Channel index for X axis
+    this.chY = chY;  // Channel index for Y axis
+    this.invertX = invertX || false;
+    this.invertY = invertY || false;
+    // Position in -1..+1 range (0 = center)
+    this.x = 0;
+    this.y = 0;
+    this.dragging = false;
+    this.kbX = 0;
+    this.kbY = 0;
+
+    this.canvas.addEventListener('mousedown', e => this.onMouseDown(e));
+    this.canvas.addEventListener('mousemove', e => this.onMouseMove(e));
+    this.canvas.addEventListener('mouseup', e => this.onMouseUp(e));
+    this.canvas.addEventListener('mouseleave', e => this.onMouseUp(e));
+    this.canvas.addEventListener('touchstart', e => { e.preventDefault(); this.onTouchStart(e); }, { passive: false });
+    this.canvas.addEventListener('touchmove', e => { e.preventDefault(); this.onTouchMove(e); }, { passive: false });
+    this.canvas.addEventListener('touchend', e => this.onMouseUp(e));
+
+    this.draw();
+  }
+
+  getKnobPos() {
+    const cx = STICK_RADIUS + this.x * (STICK_RADIUS - KNOB_RADIUS - 4);
+    const cy = STICK_RADIUS - this.y * (STICK_RADIUS - KNOB_RADIUS - 4);
+    return { cx, cy };
+  }
+
+  draw() {
+    const ctx = this.ctx;
+    const r = STICK_RADIUS;
+    ctx.clearRect(0, 0, STICK_SIZE, STICK_SIZE);
+
+    // Grid lines
+    ctx.strokeStyle = '#1a3a5c';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(r, 0); ctx.lineTo(r, STICK_SIZE);
+    ctx.moveTo(0, r); ctx.lineTo(STICK_SIZE, r);
+    ctx.stroke();
+
+    // Crosshair circle
+    ctx.strokeStyle = '#0f3460';
+    ctx.beginPath();
+    ctx.arc(r, r, r * 0.5, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Range circle
+    ctx.strokeStyle = '#1a3a5c';
+    ctx.beginPath();
+    ctx.arc(r, r, r - KNOB_RADIUS - 4, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Knob
+    const { cx, cy } = this.getKnobPos();
+    const grad = ctx.createRadialGradient(cx, cy, 2, cx, cy, KNOB_RADIUS);
+    grad.addColorStop(0, '#e94560');
+    grad.addColorStop(1, '#8b1a30');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(cx, cy, KNOB_RADIUS, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Knob border
+    ctx.strokeStyle = '#ff6b81';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(cx, cy, KNOB_RADIUS, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Channel values text
+    ctx.fillStyle = '#888';
+    ctx.font = '10px monospace';
+    ctx.textAlign = 'center';
+    const xVal = this.invertX ? -this.x : this.x;
+    const yVal = this.invertY ? -this.y : this.y;
+    ctx.fillText(`${CH_NAMES[this.chX]}:${Math.round(xVal * 100)}%`, r, STICK_SIZE - 4);
+    ctx.fillText(`${CH_NAMES[this.chY]}:${Math.round(yVal * 100)}%`, r, 12);
+  }
+
+  setFromEvent(e) {
+    const rect = this.canvas.getBoundingClientRect();
+    const px = (e.clientX || e.touches[0].clientX) - rect.left;
+    const py = (e.clientY || e.touches[0].clientY) - rect.top;
+    const maxR = STICK_RADIUS - KNOB_RADIUS - 4;
+    let dx = (px - STICK_RADIUS) / maxR;
+    let dy = -(py - STICK_RADIUS) / maxR;
+    // Clamp to circle
+    const dist = Math.sqrt(dx * dx + dy * dy);
+    if (dist > 1) { dx /= dist; dy /= dist; }
+    this.x = dx;
+    this.y = dy;
+    this.updateChannels();
+    this.draw();
+  }
+
+  onMouseDown(e) { this.dragging = true; this.setFromEvent(e); }
+  onMouseMove(e) { if (this.dragging) this.setFromEvent(e); }
+  onMouseUp(e) { this.dragging = false; }
+  onTouchStart(e) { this.dragging = true; this.setFromEvent(e); }
+  onTouchMove(e) { if (this.dragging) this.setFromEvent(e); }
+
+  // Update txChannels from stick position
+  updateChannels() {
+    const xVal = this.invertX ? -this.x : this.x;
+    const yVal = this.invertY ? -this.y : this.y;
+    // Map -1..+1 to CRSF range 0..2047 (center=992)
+    txChannels[this.chX] = Math.round(992 + xVal * 992);
+    txChannels[this.chY] = Math.round(992 + yVal * 992);
+  }
+
+  // Set stick position from rxChannels (radio -> ground station)
+  setFromRxChannels() {
+    const xRaw = rxChannels[this.chX];
+    const yRaw = rxChannels[this.chY];
+    let xNorm = (xRaw - 992) / 992;
+    let yNorm = (yRaw - 992) / 992;
+    if (this.invertX) xNorm = -xNorm;
+    if (this.invertY) yNorm = -yNorm;
+    // Only update if not being dragged
+    if (!this.dragging) {
+      this.x = Math.max(-1, Math.min(1, xNorm));
+      this.y = Math.max(-1, Math.min(1, yNorm));
+      this.draw();
+    }
+  }
+
+  // Keyboard control
+  applyKeyboard(dx, dy) {
+    this.kbX = Math.max(-1, Math.min(1, this.kbX + dx));
+    this.kbY = Math.max(-1, Math.min(1, this.kbY + dy));
+    this.x = this.kbX;
+    this.y = this.kbY;
+    this.updateChannels();
+    this.draw();
+  }
+
+  center() {
+    this.kbX = 0;
+    this.kbY = 0;
+    this.x = 0;
+    this.y = 0;
+    this.updateChannels();
+    this.draw();
+  }
+}
+
+// Left stick: CH3 (throttle) = X, CH2 (elevator) = Y
+// Right stick: CH1 (aileron) = X, CH4 (rudder) = Y
+// Standard mode: left=throttle/rudder, right=aileron/elevator
+// CH1=Aileron, CH2=Elevator, CH3=Throttle, CH4=Rudder
+let stickL, stickR;
+
+// ==================== Channel Bars ====================
+function initChannelBars() {
+  const grid = document.getElementById('channelsGrid');
+  grid.innerHTML = '';
+  for (let i = 0; i < 16; i++) {
+    const bar = document.createElement('div');
+    bar.className = 'ch-bar';
+    bar.innerHTML = `
+      <div class="ch-name">${CH_NAMES[i]}</div>
+      <div class="ch-track">
+        <div class="ch-center"></div>
+        <div class="ch-fill" id="chFill${i}"></div>
+      </div>
+      <div class="ch-value" id="chVal${i}">0</div>`;
+    grid.appendChild(bar);
+  }
+}
+
+function updateChannelBars() {
+  for (let i = 0; i < 16; i++) {
+    const raw = rxChannels[i];
+    const pct = crsfToPercent(raw);
+    const fill = document.getElementById(`chFill${i}`);
+    const val = document.getElementById(`chVal${i}`);
+    if (fill) fill.style.height = pct + '%';
+    if (val) val.textContent = Math.round(crsfToSigned(raw)) + '%';
+  }
+}
+
+// ==================== Web Serial ====================
+let port = null;
+let reader = null;
+let writer = null;
+let connected = false;
+let streamingActive = false;
+let readLoopRunning = false;
+let crsfFrameCount = 0;        // Count of received CRSF frames
+let lastFrameTime = 0;         // Timestamp of last received CRSF frame
+
+async function toggleConnection() {
+  if (connected) {
+    await disconnect();
+  } else {
+    await connect();
+  }
+}
+
+async function connect() {
+  try {
+    port = await navigator.serial.requestPort();
+    await port.open({ baudRate: 115200 });
+    connected = true;
+    crsfFrameCount = 0;
+    updateStatus();
+    logCli('=== EdgeTX CRSF Ground Station v1.1 (Native Mode) ===', 'sys');
+    logCli('Connected to USB Serial @ 115200 baud', 'sys');
+    logCli('Radio: Waiting for CRSF channel frames...', 'sys');
+    logCli('Set radio: SYS -> USB Mode -> Serial', 'sys');
+    logCli('', 'sys');
+    startReadLoop();
+  } catch (e) {
+    logCli('Connection error: ' + e.message, 'sys');
+  }
+}
+
+async function disconnect() {
+  try {
+    streamingActive = false;
+    if (streamInterval) { clearInterval(streamInterval); streamInterval = null; }
+    if (reader) { await reader.cancel(); reader = null; }
+    if (writer) { writer.releaseLock(); writer = null; }
+    if (port) { await port.close(); port = null; }
+  } catch (e) { /* ignore */ }
+  connected = false;
+  readLoopRunning = false;
+  crsfFrameCount = 0;
+  const fc = document.getElementById('frameCounter');
+  if (fc) { fc.textContent = 'Frames: 0'; fc.className = 'status disconnected'; }
+  updateStatus();
+  logCli('Disconnected', 'sys');
+}
+
+function updateStatus() {
+  const badge = document.getElementById('statusBadge');
+  const btn = document.getElementById('btnConnect');
+  if (connected) {
+    badge.textContent = 'Connected';
+    badge.className = 'status connected';
+    btn.textContent = 'Disconnect';
+  } else {
+    badge.textContent = 'Disconnected';
+    badge.className = 'status disconnected';
+    btn.textContent = 'Connect';
+  }
+}
+
+async function startReadLoop() {
+  if (readLoopRunning) return;
+  readLoopRunning = true;
+  const decoder = new TextDecoderStream();
+  const readableStreamClosed = port.readable.pipeTo(decoder.writable);
+  reader = decoder.readable.getReader();
+
+  // Also get raw bytes for CRSF parsing
+  // We need a raw reader for binary data, so let's use a different approach
+  // Actually, we need to read raw bytes for CRSF frames
+  // Let's cancel the text reader and use raw
+  reader.cancel();
+  await readableStreamClosed.catch(() => {});
+  reader = null;
+
+  // Use raw reader
+  while (port && port.readable && readLoopRunning) {
+    reader = port.readable.getReader();
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value) processIncomingData(value);
+      }
+    } catch (e) {
+      // reader.cancel() causes this
+    } finally {
+      reader.releaseLock();
+      reader = null;
+    }
+  }
+}
+
+// Buffer for incoming data
+let textLineBuf = '';
+let rawByteCount = 0;       // Total raw bytes received (for debug)
+let lastDebugLogTime = 0;   // Throttle debug log
+let sampleHexBuf = '';      // Sample hex of recent non-CRSF bytes
+
+function processIncomingData(data) {
+  rawByteCount += data.length;
+
+  for (let i = 0; i < data.length; i++) {
+    const byte = data[i];
+
+    // Try CRSF parser first
+    const channels = processCrsfByte(byte);
+    if (channels) {
+      // Got valid CRSF channel data from radio!
+      crsfFrameCount++;
+      lastFrameTime = performance.now();
+      rxChannels = channels;
+      updateChannelBars();
+      if (!stickL.dragging) stickL.setFromRxChannels();
+      if (!stickR.dragging) stickR.setFromRxChannels();
+
+      // Update frame counter in header
+      const fc = document.getElementById('frameCounter');
+      if (fc) {
+        fc.textContent = 'Frames: ' + crsfFrameCount;
+        fc.className = 'status connected';
+      }
+
+      // Log first few frames, then throttle
+      if (crsfFrameCount <= 3) {
+        logCli('[CRSF] Frame #' + crsfFrameCount + ' received - CH1=' + channels[0] + ' CH2=' + channels[1] + ' CH3=' + channels[2] + ' CH4=' + channels[3], 'crsf');
+      } else if (crsfFrameCount === 10) {
+        logCli('[CRSF] Receiving frames OK (' + crsfFrameCount + ' total)...', 'sys');
+      }
+      continue;
+    }
+
+    // If CRSF parser is in the middle of a frame, skip text processing
+    if (crsfRxState !== CRSF_STATE_SYNC) continue;
+
+    // Non-CRSF bytes: collect hex for debug
+    sampleHexBuf += ('0' + byte.toString(16)).slice(-2) + ' ';
+    if (sampleHexBuf.length > 64) sampleHexBuf = sampleHexBuf.slice(-64);
+  }
+
+  // Periodic debug: show what we're actually receiving (every 2s)
+  const now = performance.now();
+  if (now - lastDebugLogTime > 2000 && rawByteCount > 0) {
+    lastDebugLogTime = now;
+    if (crsfFrameCount === 0 && sampleHexBuf.length > 0) {
+      logCli('[DBG] Raw: ' + rawByteCount + ' bytes | No CRSF frames', 'sys');
+      logCli('[DBG] Hex: ' + sampleHexBuf.slice(0, 48), 'sys');
+      let asciiStr = '';
+      for (let j = 0; j < Math.min(sampleHexBuf.length, 48); j += 3) {
+        const b = parseInt(sampleHexBuf.substr(j, 2), 16);
+        asciiStr += (b >= 32 && b < 127) ? String.fromCharCode(b) : '.';
+      }
+      logCli('[DBG] ASCII: "' + asciiStr + '"', 'sys');
+    } else if (crsfFrameCount === 0 && rawByteCount === 0) {
+      logCli('[DBG] Zero bytes received! Check USB cable/port.', 'sys');
+    }
+    sampleHexBuf = '';
+  }
+}
+
+async function sendRaw(data) {
+  if (!port || !port.writable) return;
+  if (!writer) {
+    writer = port.writable.getWriter();
+  }
+  try {
+    await writer.write(data);
+  } catch (e) {
+    logCli('Send error: ' + e.message, 'sys');
+    writer.releaseLock();
+    writer = null;
+  }
+}
+
+async function sendCli(text) {
+  if (!connected) { logCli('Not connected', 'sys'); return; }
+  const data = new Uint8Array([...new TextEncoder().encode(text), 0x0D, 0x0A]);
+  logCli('> ' + text, 'tx');
+  await sendRaw(data);
+}
+
+function sendCliCmd() {
+  const input = document.getElementById('cliInput');
+  if (input.value.trim()) {
+    sendCli(input.value.trim());
+    input.value = '';
+  }
+}
+
+function resetSticks() {
+  if (stickL) stickL.center();
+  if (stickR) stickR.center();
+  logCli('[SYS] Sticks centered', 'sys');
+}
+
+// ==================== CRSF Channel Streaming (Ground -> Radio) ====================
+let streamInterval = null;
+
+async function toggleStream() {
+  if (streamingActive) {
+    streamingActive = false;
+    if (streamInterval) { clearInterval(streamInterval); streamInterval = null; }
+    document.getElementById('btnStream').textContent = 'Stream OFF';
+    document.getElementById('btnStream').classList.remove('active');
+    logCli('[SYS] CRSF channel streaming stopped', 'sys');
+  } else {
+    if (!connected) { logCli('Not connected', 'sys'); return; }
+    streamingActive = true;
+    document.getElementById('btnStream').textContent = 'Stream ON';
+    document.getElementById('btnStream').classList.add('active');
+    logCli('[SYS] CRSF channel streaming started (20Hz) -> Radio', 'sys');
+    logCli('[SYS] Note: Standard EdgeTX may ignore incoming trainer data', 'sys');
+    logCli('[SYS] unless trainer mode is properly configured.', 'sys');
+    // Send CRSF channel frames at 20Hz
+    streamInterval = setInterval(() => {
+      if (connected && streamingActive) {
+        const frame = encodeCrsfChannels(txChannels);
+        sendRaw(frame);
+      }
+    }, 50);
+  }
+}
+
+// ==================== CLI Output ====================
+function logCli(text, cls) {
+  const out = document.getElementById('cliOutput');
+  const span = document.createElement('span');
+  span.className = cls || '';
+  span.textContent = text + '\n';
+  out.appendChild(span);
+  out.scrollTop = out.scrollHeight;
+}
+
+function clearCli() {
+  document.getElementById('cliOutput').innerHTML = '';
+}
+
+// ==================== Keyboard Control ====================
+const keysDown = new Set();
+const KB_STEP = 0.05;
+const KB_REPEAT = 40; // ms
+
+let kbInterval = null;
+
+function startKeyboard() {
+  document.addEventListener('keydown', e => {
+    if (document.activeElement === document.getElementById('cliInput')) return;
+    keysDown.add(e.key);
+    e.preventDefault();
+  });
+  document.addEventListener('keyup', e => {
+    keysDown.delete(e.key);
+    if (e.key === ' ') {
+      stickL.center();
+      stickR.center();
+    }
+  });
+
+  kbInterval = setInterval(() => {
+    if (document.activeElement === document.getElementById('cliInput')) return;
+    let moved = false;
+    // Right stick: WASD -> CH1 (Aileron), CH2 (Elevator)
+    if (keysDown.has('a')) { stickR.applyKeyboard(-KB_STEP, 0); moved = true; }
+    if (keysDown.has('d')) { stickR.applyKeyboard(KB_STEP, 0); moved = true; }
+    if (keysDown.has('w')) { stickR.applyKeyboard(0, KB_STEP); moved = true; }
+    if (keysDown.has('s')) { stickR.applyKeyboard(0, -KB_STEP); moved = true; }
+    // Left stick: Arrows -> CH3 (Throttle), CH4 (Rudder)
+    if (keysDown.has('ArrowLeft')) { stickL.applyKeyboard(-KB_STEP, 0); moved = true; }
+    if (keysDown.has('ArrowRight')) { stickL.applyKeyboard(KB_STEP, 0); moved = true; }
+    if (keysDown.has('ArrowUp')) { stickL.applyKeyboard(0, KB_STEP); moved = true; }
+    if (keysDown.has('ArrowDown')) { stickL.applyKeyboard(0, -KB_STEP); moved = true; }
+  }, KB_REPEAT);
+}
+
+// ==================== Gamepad (HID) Mode ====================
+let gamepadActive = false;
+let gamepadIndex = -1;
+let gamepadAnimFrame = null;
+
+// Standard HID gamepad axis mapping for EdgeTX radios:
+// EdgeTX joystick mode typically maps:
+//   axis0=Right X(Ail), axis1=Right Y(Ele), axis2=Left X(Thr), axis3=Left Y(Rud)
+// Gamepad Y axes are inverted (up=-1, down=+1), so we invert them.
+// Values are stored in rxChannels as CRSF raw (0-2047, center=992)
+const GP_AXIS_MAP = {
+  default: { ail: 0, ele: 1, thr: 2, rud: 3 },   // most common EdgeTX mapping
+};
+let gpAxisMap = GP_AXIS_MAP.default;
+let gpDeadzone = 0.05;  // ignore tiny movements
+let gpInvertY = true;   // Gamepad Y axes are inverted (up = negative)
+
+function toggleGamepad() {
+  if (gamepadActive) {
+    stopGamepad();
+  } else {
+    startGamepad();
+  }
+}
+
+function startGamepad() {
+  if (!navigator.getGamepads) {
+    logCli('[GP] Error: Browser does not support Gamepad API', 'sys');
+    return;
+  }
+
+  const gps = navigator.getGamepads();
+  let found = false;
+  for (let i = 0; i < gps.length; i++) {
+    if (gps[i]) {
+      gamepadIndex = i;
+      found = true;
+      break;
+    }
+  }
+
+  if (!found) {
+    logCli('[GP] No gamepad detected!', 'sys');
+    logCli('[GP] Setup:', 'sys');
+    logCli('[GP]   1. Radio: Hardware -> Serial -> USB-VCP -> Joystick', 'sys');
+    logCli('[GP]   2. Reconnect USB cable', 'sys');
+    logCli('[GP]   3. Press a button on the radio', 'sys');
+    logCli('[GP]   4. Click "Gamepad (HID)" again', 'sys');
+    window.addEventListener('gamepadconnected', onGamepadConnected);
+    return;
+  }
+
+  gamepadActive = true;
+  document.getElementById('btnGamepad').textContent = 'Gamepad ON';
+  document.getElementById('btnGamepad').classList.add('active');
+  logCli('[GP] Connected: ' + gps[gamepadIndex].id, 'sys');
+  logCli('[GP] Axes: ' + gps[gamepadIndex].axes.length + ', Buttons: ' + gps[gamepadIndex].buttons.length, 'sys');
+
+  // Log axis values for debugging (move sticks to see which axis changes)
+  logCli('[GP] Move sticks to detect mapping...', 'sys');
+  logCli('[GP] Axis values: ' + Array.from(gps[gamepadIndex].axes).map((v,i) => 'A'+i+'='+v.toFixed(2)).join(' '), 'sys');
+
+  pollGamepad();
+}
+
+function stopGamepad() {
+  gamepadActive = false;
+  gamepadIndex = -1;
+  if (gamepadAnimFrame) { cancelAnimationFrame(gamepadAnimFrame); gamepadAnimFrame = null; }
+  window.removeEventListener('gamepadconnected', onGamepadConnected);
+  document.getElementById('btnGamepad').textContent = 'Gamepad (HID)';
+  document.getElementById('btnGamepad').classList.remove('active');
+  logCli('[GP] Disconnected', 'sys');
+}
+
+function onGamepadConnected(e) {
+  logCli('[GP] Gamepad connected: ' + e.gamepad.id, 'sys');
+  window.removeEventListener('gamepadconnected', onGamepadConnected);
+  startGamepad();
+}
+
+// Convert gamepad axis value (-1..+1) to CRSF raw (0..2047, center=992)
+function axisToCrsf(axIdx, axes, invert) {
+  if (axIdx >= axes.length) return 992;  // center
+  let v = axes[axIdx];
+  if (Math.abs(v) < gpDeadzone) v = 0;
+  if (invert) v = -v;
+  // v is now -1..+1, map to 0..2047
+  return Math.round(992 + v * 992);
+}
+
+let gpDebugCount = 0;
+
+function pollGamepad() {
+  if (!gamepadActive) return;
+
+  const gps = navigator.getGamepads();
+  const gp = gps[gamepadIndex];
+  if (!gp) {
+    logCli('[GP] Gamepad lost!', 'sys');
+    stopGamepad();
+    return;
+  }
+
+  const axes = gp.axes;
+  const map = gpAxisMap;
+
+  // Map axes to CRSF channel values (0-2047)
+  // CH1=Aileron(RX), CH2=Elevator(RY), CH3=Throttle(LX), CH4=Rudder(LY)
+  rxChannels[0] = axisToCrsf(map.ail, axes, false);       // Aileron - X axis, no invert
+  rxChannels[1] = axisToCrsf(map.ele, axes, gpInvertY);   // Elevator - Y axis, invert
+  rxChannels[2] = axisToCrsf(map.thr, axes, false);       // Throttle - X axis, no invert
+  rxChannels[3] = axisToCrsf(map.rud, axes, gpInvertY);   // Rudder - Y axis, invert
+
+  // Update display
+  updateChannelBars();
+  if (!stickL.dragging) stickL.setFromRxChannels();
+  if (!stickR.dragging) stickR.setFromRxChannels();
+
+  crsfFrameCount++;
+  lastFrameTime = performance.now();
+  const fc = document.getElementById('frameCounter');
+  if (fc) fc.textContent = 'Frames: ' + crsfFrameCount;
+
+  // Debug: log axis values every 100 frames
+  gpDebugCount++;
+  if (gpDebugCount === 1 || gpDebugCount === 60) {
+    const axStr = Array.from(axes).map((v,i) => 'A'+i+'='+v.toFixed(2)).join(' ');
+    logCli('[GP] ' + axStr, 'sys');
+    logCli('[GP] CH1=' + rxChannels[0] + ' CH2=' + rxChannels[1] + ' CH3=' + rxChannels[2] + ' CH4=' + rxChannels[3], 'sys');
+  }
+
+  gamepadAnimFrame = requestAnimationFrame(pollGamepad);
+}
+
+// ==================== Init ====================
+function init() {
+  // Left stick: CH3=Throttle (X), CH4=Rudder (Y)
+  // Right stick: CH1=Aileron (X), CH2=Elevator (Y)
+  stickL = new VirtualStick('stickL', 2, 3, false, false);
+  stickR = new VirtualStick('stickR', 0, 1, false, false);
+  initChannelBars();
+  startKeyboard();
+  logCli('=== EdgeTX CRSF Ground Station v1.2 ===', 'sys');
+  logCli('Two input modes available:', 'sys');
+  logCli('', 'sys');
+  logCli('[Mode A] Gamepad (HID) - RECOMMENDED for HelloRadio V16:', 'sys');
+  logCli('  1. Radio: Hardware -> Serial -> USB-VCP -> Joystick', 'sys');
+  logCli('  2. Connect USB cable', 'sys');
+  logCli('  3. Click "Gamepad (HID)" button above', 'sys');
+  logCli('', 'sys');
+  logCli('[Mode B] Serial (CRSF) - needs custom firmware:', 'sys');
+  logCli('  1. Radio: Hardware -> Serial -> USB-VCP -> CLI', 'sys');
+  logCli('  2. Click "Connect (Serial)" button', 'sys');
+  logCli('', 'sys');
+  logCli('Keyboard: WASD=Right Stick, Arrows=Left Stick, Space=Center', 'sys');
+}
+
+init();
+</script>
+</body>
+</html>

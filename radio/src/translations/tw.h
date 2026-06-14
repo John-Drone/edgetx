@@ -209,7 +209,7 @@
 #define TR_VTRAINER_SLAVE_JACK         "學生從機/教練口"
 #define TR_VTRAINER_MASTER_SBUS_MODULE "教練主機/SBUS模塊"
 #define TR_VTRAINER_MASTER_CPPM_MODULE "教練從機/CPPM模塊"
-#define TR_VTRAINER_MASTER_BATTERY     "教練主機/端口"
+#define TR_VTRAINER_MASTER_BATTERY     "教練主機/CRSF串口"
 #define TR_VTRAINER_BLUETOOTH          "教練主機/藍牙","教練從機/藍牙"
 #define TR_VTRAINER_MULTI              "教練主機/多協議"
 #define TR_VFAILSAFE                   "未設置","失控保持","自定義","無脈衝", "接收機"

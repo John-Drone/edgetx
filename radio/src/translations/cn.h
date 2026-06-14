@@ -204,7 +204,7 @@
 #define TR_VTRAINER_SLAVE_JACK         "学生从机/教练口"
 #define TR_VTRAINER_MASTER_SBUS_MODULE "教练主机/SBUS模块"
 #define TR_VTRAINER_MASTER_CPPM_MODULE "教练从机/CPPM模块"
-#define TR_VTRAINER_MASTER_BATTERY     "教练主机/串口"
+#define TR_VTRAINER_MASTER_BATTERY     "教练主机/CRSF串口"
 #define TR_VTRAINER_BLUETOOTH          "教练主机/蓝牙","教练从机/蓝牙"
 #define TR_VTRAINER_MULTI              "教练主机/多协议"
 #define TR_VFAILSAFE                   "未设置","失控保持","自定义","无脉冲","接收机"
