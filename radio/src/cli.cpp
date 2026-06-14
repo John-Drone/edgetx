@@ -78,6 +78,11 @@ static void* cliSerialDriverCtx = nullptr;
 // CRSF trainer mode state (for ground station reverse control)
 static bool cliTrainerCrsfActive = false;
 
+// CRSF channel data streaming state (radio -> ground station)
+static bool cliCrsfStreamActive = false;
+static uint32_t cliCrsfStreamLastSend = 0;
+#define CRSF_STREAM_INTERVAL_MS  50  // 20 Hz channel data output
+
 // CRSF frame parser state machine
 enum CrsfRxState {
   CRSF_STATE_SYNC,     // Waiting for sync byte (0xEE or 0xC8)
@@ -1466,6 +1471,49 @@ static void cliDecodeCrsfChannels(const uint8_t* frame, uint8_t frameLen)
 }
 
 /**
+ * Build and send a CRSF channel frame (type 0x16) over the CLI serial port.
+ * Encodes channelOutputs[0..15] as packed 11-bit values.
+ * Frame format: [0xC8][len=24][0x16][22 bytes channel data][CRC8]
+ */
+static void cliSendCrsfChannelsFrame()
+{
+  if (!cliSendCb) return;
+
+  uint8_t frame[26]; // addr(1) + len(1) + type(1) + 22 bytes + crc(1)
+  frame[0] = 0xC8;   // UART sync byte (radio -> ground station)
+  frame[1] = 24;     // length = 1(type) + 22(data) + 1(crc)
+  frame[2] = CRSF_TYPE_CHANNELS; // 0x16
+
+  // Encode 16 channels * 11 bits = 176 bits = 22 bytes
+  uint32_t bits = 0;
+  uint8_t bitsavailable = 0;
+  uint8_t idx = 3;
+  for (int i = 0; i < 16; i++) {
+    // channelOutputs range: -1024 ~ +1024
+    // CRSF 11-bit range: 0 ~ 2047, center = 992 (0x3E0)
+    // encode: raw = CRSF_CH_CENTER + (channelOutputs[i] * 4) / 5
+    int32_t val = (int32_t)CRSF_CH_CENTER + ((int32_t)channelOutputs[i] * 4) / 5;
+    if (val < 0) val = 0;
+    if (val > 2047) val = 2047;
+    bits |= (uint32_t)val << bitsavailable;
+    bitsavailable += CRSF_CH_BITS;
+    while (bitsavailable >= 8) {
+      frame[idx++] = (uint8_t)(bits & 0xFF);
+      bits >>= 8;
+      bitsavailable -= 8;
+    }
+  }
+
+  // CRC over type + payload (len - 1 = 23 bytes)
+  frame[idx] = crc8(&frame[2], 23);
+
+  // Send raw bytes
+  for (int i = 0; i < 26; i++) {
+    cliSendCb(cliSendCtx, frame[i]);
+  }
+}
+
+/**
  * CRSF frame parser state machine. Called byte-by-byte from the CLI task.
  * When a complete valid CRSF frame is received, populates trainerInput[].
  */
@@ -1535,6 +1583,7 @@ int cliTrainer(const char ** argv)
     cliSerialPrint("trainer valid = %s", isTrainerValid() ? "yes" : "no");
     cliSerialPrint("trainer connected = %s", isTrainerConnected() ? "yes" : "no");
     cliSerialPrint("cli crsf active = %s", cliTrainerCrsfActive ? "yes" : "no");
+    cliSerialPrint("cli crsf stream = %s", cliCrsfStreamActive ? "yes" : "no");
     cliSerialPrint("trainerInput[0..3] = %d %d %d %d",
                    (int)trainerInput[0], (int)trainerInput[1],
                    (int)trainerInput[2], (int)trainerInput[3]);
@@ -1567,6 +1616,27 @@ int cliTrainer(const char ** argv)
       g_model.trainerData.mode = TRAINER_MODE_OFF;
       storageDirty(EE_MODEL);
       cliSerialPrint("trainer: CLI CRSF mode OFF");
+      return 0;
+    }
+    cliSerialPrint("trainer: unknown argument '%s'", argv[2]);
+    return 0;
+  }
+
+  if (!strcmp(argv[1], "stream")) {
+    // Stream CRSF channel data from radio to ground station
+    if (argv[2][0] == '\0') {
+      cliSerialPrint("Usage: trainer stream on|off");
+      return 0;
+    }
+    if (!strcmp(argv[2], "on")) {
+      cliCrsfStreamActive = true;
+      cliCrsfStreamLastSend = 0;
+      cliSerialPrint("trainer: CRSF channel stream ON (20Hz)");
+      return 0;
+    }
+    if (!strcmp(argv[2], "off")) {
+      cliCrsfStreamActive = false;
+      cliSerialPrint("trainer: CRSF channel stream OFF");
       return 0;
     }
     cliSerialPrint("trainer: unknown argument '%s'", argv[2]);
@@ -1840,7 +1910,7 @@ const CliCommand cliCommands[] = {
   { "set", cliSet, "<what> <value>" },
   { "print", cliDisplay, "<address> [<size>] | <what>" },
   { "p", cliDisplay, "<address> [<size>] | <what>" },
-  { "trainer", cliTrainer, "crsf on|off | sbus on|off | mode <0-6> | status" },
+  { "trainer", cliTrainer, "crsf on|off | stream on|off | sbus on|off | mode <0-6> | status" },
 #if defined(ENABLE_SERIAL_PASSTHROUGH)
   { "serialpassthrough", cliSerialPassthrough, "<port type> <port number>"},
 #endif
@@ -1946,6 +2016,15 @@ void cliTask(void * pdata)
 
     if (!mixerTaskRunning()) {
       WDG_RESET();
+    }
+
+    // Periodic CRSF channel data streaming (radio -> ground station)
+    if (cliCrsfStreamActive) {
+      uint32_t now = RTOS_GET_MS();
+      if (now - cliCrsfStreamLastSend >= CRSF_STREAM_INTERVAL_MS) {
+        cliSendCrsfChannelsFrame();
+        cliCrsfStreamLastSend = now;
+      }
     }
 
     if (!xReceivedBytes) {
